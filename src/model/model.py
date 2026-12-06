@@ -33,6 +33,13 @@ from .learned_distance_watershed import (
     UNet_LearnedDistance_Watershed,
     eval_learned_distance_watershed_epoch,
 )
+from .unet_3class_cc import (
+    ThreeClassSegmentationLoss,
+    UNet_3Class_CC,
+    eval_three_class_epoch,
+    profile_model,
+    save_three_class_visualizations,
+)
 from .utils import (
     DEFAULT_CONFIG_PATH,
     PROJECT_ROOT,
@@ -278,6 +285,15 @@ class InstanSeg_UNet(nn.Module):
         )
 
 
+THREE_CLASS_CC_NAMES = {
+    "unet_3class_cc",
+    "unet_3class_cc_interior_baseline",
+    "three_class_cc",
+    "three_class_connected_components",
+    "UNet_3Class_CC",
+}
+
+
 class InstanSegModel:
     """Configuration-first façade for training, checkpointing, and evaluation."""
 
@@ -411,6 +427,14 @@ class InstanSegModel:
                 minimum_marker_area=model_config["minimum_marker_area"],
                 minimum_instance_area=model_config["minimum_instance_area"],
                 connectivity=model_config["connectivity"],
+            )
+        if model_config["model_name"] in THREE_CLASS_CC_NAMES:
+            return UNet_3Class_CC(
+                in_channels=model_config["input_channels"],
+                channels=model_config["unet_channels"],
+                connectivity=model_config["connectivity"],
+                min_component_area=model_config["minimum_instance_area"],
+                boundary_radius=model_config["boundary_radius"],
             )
         if model_config["model_name"] == "semantic_unet":
             return SemanticSegmentationUNet(
@@ -581,6 +605,7 @@ class InstanSegModel:
         learned_distance_mode = (
             config["model"]["model_name"] in learned_distance_names
         )
+        three_class_mode = config["model"]["model_name"] in THREE_CLASS_CC_NAMES
         dela_mode = config["model"]["model_name"] in {
             "dela_net",
             "discriminative_embedding_learned_assignment",
@@ -640,7 +665,21 @@ class InstanSegModel:
         self.logger.info("Data loaders and preprocessing initialized.")
 
         self.model = self._build_model(config).to(self.device)
-        if semantic_mode:
+        if three_class_mode:
+            loss_fn = self._build_three_class_loss(config["model"])
+            imgsz = config["preprocessing"]["imgsz"]
+            model_profile = profile_model(
+                self.model,
+                input_shape=(1, config["model"]["input_channels"], imgsz, imgsz),
+                device=self.device,
+                warmup=1,
+                runs=2,
+            )
+            self.logger.info("Model profile: %s", model_profile)
+            self.logger.info(
+                "Checkpoint selection uses validation object_f1 with -val_loss tie-breaker."
+            )
+        elif semantic_mode:
             loss_fn = SemanticSegmentationLoss()
         elif learned_distance_mode:
             loss_fn = LearnedDistanceWatershedLoss()
@@ -700,6 +739,7 @@ class InstanSegModel:
 
         history: list[dict[str, Any]] = []
         best_val_loss = float("inf")
+        best_val_f1 = -1.0
         patience_count = 0
         start_epoch = 1
         checkpoint_path: Path | None = None
@@ -728,6 +768,7 @@ class InstanSegModel:
             history = list(checkpoint.get("history", []))
             start_epoch = int(checkpoint.get("epoch", 0)) + 1
             best_val_loss = float(checkpoint.get("best_val_loss", float("inf")))
+            best_val_f1 = float(checkpoint.get("best_val_f1", -1.0))
             patience_count = int(checkpoint.get("patience_count", 0))
             if "generator_states" in checkpoint:
                 for split, state in checkpoint["generator_states"].items():
@@ -792,11 +833,36 @@ class InstanSegModel:
                 "train_loss": train_loss,
                 "train_time": train_time,
                 "val_loss": None,
+                "learning_rate": float(optimizer.param_groups[-1]["lr"]),
             }
+            if three_class_mode and component_values:
+                for key in (
+                    "ce_loss",
+                    "dice_loss",
+                    "bg_freq",
+                    "interior_freq",
+                    "boundary_freq",
+                ):
+                    if key in component_values:
+                        record[f"train_{key}"] = component_values[key]
+            if self.device.type == "cuda":
+                record["peak_gpu_memory_mb"] = float(
+                    torch.cuda.max_memory_allocated(self.device) / (1024 ** 2)
+                )
             improved = False
             if validate:
                 self.logger.info("Validation starting for epoch %d", epoch)
-                if learned_distance_mode:
+                if three_class_mode:
+                    validation = eval_three_class_epoch(
+                        self.model,
+                        self.device,
+                        loaders["val"],
+                        loss_fn,
+                        amp=amp_enabled,
+                        progress_description="Validation",
+                        boundary_radius=config["model"]["boundary_radius"],
+                    )
+                elif learned_distance_mode:
                     validation = eval_learned_distance_watershed_epoch(
                         self.model,
                         self.device,
@@ -828,7 +894,18 @@ class InstanSegModel:
                 record.update(validation)
                 record["val_loss"] = validation["loss"]
                 self.logger.info("Validation metrics: %s", validation)
-                if validation["loss"] < best_val_loss:
+                if three_class_mode:
+                    val_f1 = float(validation["object_f1"])
+                    if val_f1 > best_val_f1 or (
+                        val_f1 == best_val_f1 and validation["loss"] < best_val_loss
+                    ):
+                        best_val_f1 = val_f1
+                        best_val_loss = validation["loss"]
+                        patience_count = 0
+                        improved = True
+                    else:
+                        patience_count += 1
+                elif validation["loss"] < best_val_loss:
                     best_val_loss = validation["loss"]
                     patience_count = 0
                     improved = True
@@ -843,6 +920,7 @@ class InstanSegModel:
                 "optimizer_state_dict": optimizer.state_dict(),
                 "scaler_state_dict": scaler.state_dict(),
                 "best_val_loss": best_val_loss,
+                "best_val_f1": best_val_f1,
                 "patience_count": patience_count,
                 "history": history,
                 "rng_state": rng_state(),
@@ -881,7 +959,17 @@ class InstanSegModel:
             self.model.load_state_dict(final_checkpoint["model_state_dict"])
         if loaders.get("test") is not None:
             self.logger.info("Final test evaluation starting.")
-            if learned_distance_mode:
+            if three_class_mode:
+                test_results = eval_three_class_epoch(
+                    self.model,
+                    self.device,
+                    loaders["test"],
+                    loss_fn,
+                    amp=amp_enabled,
+                    progress_description="Test",
+                    boundary_radius=config["model"]["boundary_radius"],
+                )
+            elif learned_distance_mode:
                 test_results = eval_learned_distance_watershed_epoch(
                     self.model,
                     self.device,
@@ -911,6 +999,13 @@ class InstanSegModel:
                     progress_description="Test",
                 )
             self.logger.info("Final test results: %s", test_results)
+        if three_class_mode and config["model"]["save_visualizations"]:
+            self._save_split_visualizations(
+                config,
+                split_data,
+                datasets,
+                run_dir / "visualizations",
+            )
         self.history = history
         self.config = config
         self.logger.info(
@@ -919,6 +1014,117 @@ class InstanSegModel:
             run_dir,
         )
         return history
+
+    @staticmethod
+    def _build_three_class_loss(
+        model_config: Mapping[str, Any],
+    ) -> ThreeClassSegmentationLoss:
+        """Build the configured 3-class cross-entropy + soft Dice loss."""
+        return ThreeClassSegmentationLoss(
+            cross_entropy_weight=model_config["cross_entropy_weight"],
+            dice_weight=model_config["dice_weight"],
+            class_weights=model_config["class_weights"],
+            boundary_radius=model_config["boundary_radius"],
+        )
+
+    def _save_split_visualizations(
+        self,
+        config: Mapping[str, Any],
+        split_data: Mapping[str, Any],
+        datasets: Mapping[str, Any],
+        vis_root: Path,
+        subsets: Sequence[str] = ("val", "test"),
+        max_samples: int | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Save ordered multi-panel visualizations for requested evaluation splits."""
+        from torch.utils.data import DataLoader
+
+        try:
+            from ..dataset.dataset import collate_fn
+        except ImportError:
+            from dataset.dataset import collate_fn
+
+        limit = (
+            max_samples
+            if max_samples is not None
+            else int(config["model"]["visualization_samples"])
+        )
+        saved: dict[str, list[dict[str, Any]]] = {}
+        if limit <= 0:
+            return saved
+        for split in subsets:
+            dataset = datasets.get(split)
+            if dataset is None or not split_data[split][0]:
+                continue
+            loader = DataLoader(
+                dataset,
+                batch_size=config["training"]["batch_size"],
+                shuffle=False,
+                collate_fn=collate_fn,
+                num_workers=0,
+            )
+            names = [
+                str(meta.get("name", f"{split}_{idx:04d}"))
+                if isinstance(meta, Mapping)
+                else f"{split}_{idx:04d}"
+                for idx, meta in enumerate(split_data[split][2])
+            ]
+            saved[split] = save_three_class_visualizations(
+                self.model,
+                self.device,
+                loader,
+                vis_root / split,
+                max_samples=limit,
+                image_names=names,
+            )
+        return saved
+
+    def save_visualizations(
+        self,
+        subset: str = "test",
+        output_dir: str | Path | None = None,
+        max_samples: int | None = None,
+        **overrides: Any,
+    ) -> list[dict[str, Any]]:
+        """Render and save 7-panel diagnostic visualizations for a split."""
+        if subset not in {"val", "test"}:
+            raise ValueError("subset must be either 'val' or 'test'.")
+        config = self._load_effective_config(overrides)
+        if config["model"]["model_name"] not in THREE_CLASS_CC_NAMES:
+            raise ValueError(
+                "save_visualizations is only supported for three-class CC models."
+            )
+        splits, datasets = self._prepare_data(config, training=False)
+        if not splits[subset][0]:
+            raise ValueError(f"The requested {subset!r} split is empty.")
+        if self.model is None:
+            self.model = self._build_model(config).to(self.device)
+            checkpoint = self._initial_checkpoint
+            if checkpoint is None and self._checkpoint_path is not None:
+                checkpoint = load_checkpoint(self._checkpoint_path, self.device)
+            if checkpoint is not None:
+                state = checkpoint.get("model_state_dict")
+                if state is None:
+                    raise ValueError("Checkpoint has no model_state_dict.")
+                self.model.load_state_dict(state)
+        self.model.eval()
+        target_root = (
+            Path(output_dir)
+            if output_dir is not None
+            else PROJECT_ROOT
+            / "runs"
+            / (config["meta"]["experiment_name"] or "unet_3class_cc")
+            / "visualizations"
+        )
+        saved = self._save_split_visualizations(
+            config,
+            splits,
+            datasets,
+            target_root,
+            subsets=(subset,),
+            max_samples=max_samples,
+        )
+        return saved.get(subset, [])
 
     def eval(self, subset: str = "test", **overrides: Any) -> dict[str, float]:
         """Evaluate one supported split without modifying training artifacts."""
@@ -952,7 +1158,17 @@ class InstanSegModel:
             "unet_learned_distance_watershed",
             "UNet_LearnedDistance_Watershed",
         }
-        if config["model"]["model_name"] in learned_distance_names:
+        if config["model"]["model_name"] in THREE_CLASS_CC_NAMES:
+            results = eval_three_class_epoch(
+                self.model,
+                self.device,
+                loaders[subset],
+                self._build_three_class_loss(config["model"]),
+                amp=amp_enabled,
+                progress_description=subset.capitalize(),
+                boundary_radius=config["model"]["boundary_radius"],
+            )
+        elif config["model"]["model_name"] in learned_distance_names:
             results = eval_learned_distance_watershed_epoch(
                 self.model,
                 self.device,

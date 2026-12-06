@@ -53,6 +53,13 @@ model:
   center_distance_threshold: 0.35
   boundary_distance_threshold: 0.5
   minimum_marker_area: 1
+  boundary_radius: 1
+  boundary_neighborhood: 8
+  cross_entropy_weight: 1.0
+  dice_weight: 1.0
+  class_weights: [1.0, 1.0, 1.0]
+  save_visualizations: false
+  visualization_samples: 8
 
 optimizer:
   type: AdamW

@@ -304,6 +304,10 @@ class InstanceSegmentationMetrics:
         metrics["average_precision"] = (
             metrics["ap50"] + metrics["ap75"]
         ) / 2
+        ap_thresholds = np.round(np.arange(0.50, 0.96, 0.05), 2)
+        metrics["ap50_95"] = float(
+            np.mean([self._average_precision(float(t)) for t in ap_thresholds])
+        )
         boundary_precision = self.boundary_matched_prediction / (
             self.boundary_prediction_count + epsilon
         )

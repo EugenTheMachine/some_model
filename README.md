@@ -43,6 +43,22 @@ uses the predicted center distance as the seeded watershed surface. Tune
 `center_distance_threshold`, `boundary_distance_threshold`, and
 `minimum_marker_area` on the validation split.
 
+The three-class connected-components interior baseline is available as
+`model_name="unet_3class_cc"` (also `unet_3class_cc_interior_baseline`,
+`three_class_cc`, `UNet_3Class_CC`, with configuration in
+[`configs/unet_3class_cc_interior_baseline.yaml`](./configs/unet_3class_cc_interior_baseline.yaml)).
+It uses the classical U-Net architecture (`unet_channels: [32, 64, 128, 256, 512]`,
+two 3x3 `Conv2d` + `BatchNorm2d` + `ReLU` blocks per stage, 2x2 `MaxPool2d`
+downsampling, 2x2 `ConvTranspose2d` upsampling) with a 3-channel raw-logit
+head (`0`: background, `1`: cell interior, `2`: inter-cell boundary). Inter-cell
+boundaries are generated from 8-connected distinct positive instance neighbors
+(`boundary_radius: 1` by default). During inference, softmax + argmax retains only
+predicted interior pixels (`class == 1`) and labels connected components
+(`connectivity: 8`, `minimum_instance_area: 0`) without boundary reassignment or
+post-processing refinement. Evaluation reports per-class/macro semantic metrics,
+exact-overlap boundary P/R/F1, instance metrics (`object_f1`, `object_ap50`,
+`object_ap50_95`, `object_aji`, `object_pq`), and pixel-coverage diagnostics.
+
 ## Setup
 
 Install the dependencies from `requirements.txt`. Configure the dataset and

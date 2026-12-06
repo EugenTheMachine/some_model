@@ -74,6 +74,13 @@ DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
         "center_distance_threshold": 0.35,
         "boundary_distance_threshold": 0.5,
         "minimum_marker_area": 1,
+        "boundary_radius": 1,
+        "boundary_neighborhood": 8,
+        "cross_entropy_weight": 1.0,
+        "dice_weight": 1.0,
+        "class_weights": [1.0, 1.0, 1.0],
+        "save_visualizations": False,
+        "visualization_samples": 8,
     },
     "optimizer": {
         "type": "AdamW",
@@ -136,6 +143,14 @@ FLAT_OVERRIDE_SECTIONS = {
     "center_distance_threshold": "model",
     "boundary_distance_threshold": "model",
     "minimum_marker_area": "model",
+    "min_component_area": "model",
+    "boundary_radius": "model",
+    "boundary_neighborhood": "model",
+    "cross_entropy_weight": "model",
+    "dice_weight": "model",
+    "class_weights": "model",
+    "save_visualizations": "model",
+    "visualization_samples": "model",
     "num_recurrent_iterations": "model",
     "slot_update_iterations": "model",
     "optimizer_type": "optimizer",
@@ -286,6 +301,11 @@ def validate_config(config: Mapping[str, Any]) -> None:
         "learned_distance_watershed",
         "unet_learned_distance_watershed",
         "UNet_LearnedDistance_Watershed",
+        "unet_3class_cc",
+        "unet_3class_cc_interior_baseline",
+        "three_class_cc",
+        "three_class_connected_components",
+        "UNet_3Class_CC",
     }:
         raise ValueError(f"Unsupported model_name: {model['model_name']!r}")
     for key in (
@@ -298,6 +318,8 @@ def validate_config(config: Mapping[str, Any]) -> None:
     ):
         _require_int(model[key], key, 1)
     _require_finite(model["matched_mask_weight"], "matched_mask_weight", 0.0)
+    if "min_component_area" in model:
+        model["minimum_instance_area"] = model.pop("min_component_area")
     if "recurrent_hidden_dim" in model:
         model["recurrent_hidden_channels"] = model.pop("recurrent_hidden_dim")
     if "hidden_channels" in model:
@@ -313,6 +335,26 @@ def validate_config(config: Mapping[str, Any]) -> None:
     ):
         _require_int(model[key], key, 1)
     _require_int(model["minimum_instance_area"], "minimum_instance_area", 0)
+    _require_int(model["boundary_radius"], "boundary_radius", 1)
+    _require_int(model["boundary_neighborhood"], "boundary_neighborhood", 8)
+    if model["boundary_neighborhood"] != 8:
+        raise ValueError("boundary_neighborhood must be 8.")
+    _require_finite(model["cross_entropy_weight"], "cross_entropy_weight", 0.0)
+    _require_finite(model["dice_weight"], "dice_weight", 0.0)
+    if model["cross_entropy_weight"] + model["dice_weight"] <= 0:
+        raise ValueError("cross_entropy_weight + dice_weight must be positive.")
+    if (
+        not isinstance(model["class_weights"], (list, tuple))
+        or len(model["class_weights"]) != 3
+    ):
+        raise ValueError("class_weights must contain exactly three values.")
+    for weight in model["class_weights"]:
+        _require_finite(weight, "class_weight", 0.0)
+    if sum(model["class_weights"]) <= 0:
+        raise ValueError("At least one class weight must be positive.")
+    if not isinstance(model["save_visualizations"], bool):
+        raise ValueError("save_visualizations must be a boolean.")
+    _require_int(model["visualization_samples"], "visualization_samples", 0)
     _require_int(model["minimum_marker_area"], "minimum_marker_area", 1)
     _require_int(model["peak_min_distance"], "peak_min_distance", 1)
     _require_int(model["connectivity"], "connectivity", 4)
@@ -354,6 +396,11 @@ def validate_config(config: Mapping[str, Any]) -> None:
         "learned_distance_watershed",
         "unet_learned_distance_watershed",
         "UNet_LearnedDistance_Watershed",
+        "unet_3class_cc",
+        "unet_3class_cc_interior_baseline",
+        "three_class_cc",
+        "three_class_connected_components",
+        "UNet_3Class_CC",
     }:
         downsampling_factor = 2 ** (len(model["unet_channels"]) - 1)
         if preprocessing["imgsz"] % downsampling_factor:
