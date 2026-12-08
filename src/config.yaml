@@ -32,7 +32,7 @@ model:
   pretrained_backbone: false
   dropout: 0.0
   input_channels: 1
-  unet_channels: [32, 64, 128, 256, 512]
+  unet_channels: [32, 64, 128]
   dice_weight: 1.0
   focal_weight: 1.0
   focal_gamma: 2.0
