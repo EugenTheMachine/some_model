@@ -65,7 +65,7 @@ DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
         "visualization_samples": 8,
     },
     "unet_v3_loss": {
-        "embedding_dim": 16,
+        "embedding_dim": 4,
         "semantic_weight": 1.0,
         "variance_weight": 1.0,
         "distance_weight": 1.0,

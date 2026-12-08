@@ -11,7 +11,7 @@ from src.model.utils import load_config
 
 def test_unet_v3_random_512_input_and_foreground_only_clustering():
     """The two heads preserve 512x512 size and clustering uses only foreground."""
-    model = UNetV3(in_channels=1, channels=(4, 8), embedding_dim=16).eval()
+    model = UNetV3(in_channels=1, channels=(4, 8)).eval()
     with torch.no_grad():
         model.semantic_head.weight.zero_()
         model.semantic_head.bias.fill_(1.0)
@@ -22,7 +22,7 @@ def test_unet_v3_random_512_input_and_foreground_only_clustering():
         instances = model.predict_instances(torch.rand(1, 32, 32), cluster_eps=0.5)
 
     assert outputs.semantic_logits.shape == (1, 1, 512, 512)
-    assert outputs.embeddings.shape == (1, 16, 512, 512)
+    assert outputs.embeddings.shape == (1, 4, 512, 512)
     assert semantic.shape == (1, 512, 512)
     assert set(torch.unique(semantic).tolist()) == {1}
     assert instances.shape == (1, 32, 32)
@@ -54,7 +54,7 @@ def test_unet_v3_discriminative_loss_ignores_background_embeddings():
     labels[:, 4:7, 4:7] = 900
     labels[:, 0, 0] = -1
 
-    loss_fn = UNetV3Loss(embedding_dim=4)
+    loss_fn = UNetV3Loss()
     loss = loss_fn(UNetV3Output(logits, embeddings), labels)
     loss.backward()
 
@@ -91,6 +91,7 @@ def test_unet_v3_loss_handles_empty_instances_and_validates_embedding_shape():
 
 def test_unet_v3_config_supports_loss_section_and_flat_overrides():
     """Embedding dimensions and objective parameters are configurable."""
+    assert load_config()["unet_v3_loss"]["embedding_dim"] == 4
     config = load_config(
         overrides={
             "model_name": "unet_v3",
@@ -135,16 +136,17 @@ def test_unet_v3_facade_trains_evaluates_and_visualizes(tmp_path, monkeypatch):
         input_channels=1,
         dim_in=1,
         unet_channels=[4, 8],
-        embedding_dim=4,
+        embedding_dim=3,
         save_visualizations=True,
         visualization_samples=1,
     )
-    history = trainer.train()
+    history = trainer.train(embedding_dim=4)
     metrics = trainer.eval(subset="test")
     run_dir = tmp_path / "runs" / "unet_v3_integration"
 
     assert len(history) == 1
     assert isinstance(trainer.model, UNetV3)
+    assert trainer.model.embedding_dim == 4
     assert (run_dir / "checkpoints" / "best.pt").is_file()
     assert {"precision", "recall", "f1", "iou"} <= set(metrics)
     assert (run_dir / "visualizations" / "test" / "metadata.json").is_file()

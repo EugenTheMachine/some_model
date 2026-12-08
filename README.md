@@ -22,7 +22,7 @@ through the same data-loading and checkpointing facade. In this mode, all
 nonzero ground-truth mask pixels are converted to foreground value 1.
 
 `unet_v3` uses the UNetV2 encoder-decoder with a binary foreground head and a
-configurable pixel-embedding head (16 dimensions by default). Its
+configurable pixel-embedding head (4 dimensions by default). Its
 instance-discriminative loss pulls pixels of each instance together and pushes
 different instances apart; `predict_instances` clusters embeddings only at
 pixels selected as foreground by the semantic head. Configure embedding size

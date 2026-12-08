@@ -119,9 +119,9 @@ class InstanSegModel:
     def _load_effective_config(
         self, overrides: Mapping[str, Any]
     ) -> dict[str, dict[str, Any]]:
-        """Merge checkpoint, constructor, prior-run, and call-time settings."""
+        """Merge checkpoint, current effective, and call-time settings."""
         effective_overrides: dict[str, Any] = dict(self._checkpoint_config or {})
-        for update in (self.config, self._constructor_overrides, overrides):
+        for update in (self.config, overrides):
             for key, value in update.items():
                 if isinstance(value, Mapping) and isinstance(
                     effective_overrides.get(key), Mapping

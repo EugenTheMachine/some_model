@@ -32,7 +32,7 @@ class UNetV3(SemanticSegmentationUNet):
         self,
         in_channels: int = 1,
         channels: Sequence[int] = (32, 64, 128, 256, 512),
-        embedding_dim: int = 16,
+        embedding_dim: int = 4,
     ) -> None:
         if (
             isinstance(embedding_dim, bool)
@@ -131,7 +131,7 @@ class UNetV3Loss(nn.Module):
 
     def __init__(
         self,
-        embedding_dim: int = 16,
+        embedding_dim: int = 4,
         semantic_weight: float = 1.0,
         variance_weight: float = 1.0,
         distance_weight: float = 1.0,
