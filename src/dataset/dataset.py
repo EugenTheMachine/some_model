@@ -40,6 +40,7 @@ class Segmentation_Dataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         binarize_masks: bool = False,
         target_mode: str = "instance",
         squeeze_image_channel: bool | None = None,
+        border_thickness: int = 2,
     ) -> None:
         self.X = list(img)
         self.Y = list(label)
@@ -75,7 +76,9 @@ class Segmentation_Dataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             processed_labels: list[np.ndarray] = []
             for mask in self.Y:
                 resized_mask = resize_mask_nearest(mask, self.size)
-                semantic, layer_map = build_unet_v2_targets(resized_mask)
+                semantic, layer_map = build_unet_v2_targets(
+                    resized_mask, border_thickness=border_thickness
+                )
                 processed_labels.append(
                     np.stack([semantic, layer_map], axis=0).astype(
                         np.int32, copy=False

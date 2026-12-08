@@ -184,6 +184,7 @@ class InstanSegModel:
                 augmentation_type=config["preprocessing"]["augmentation_type"],
                 channel_invariant=config["preprocessing"]["dim_in"] == 1,
                 target_mode="unet_v2",
+                border_thickness=config["model"]["border_thickness"],
             )
         return splits, datasets
 
@@ -528,7 +529,11 @@ class InstanSegModel:
             focal_weight=model_config["focal_weight"],
             dice_weight=model_config["dice_weight"],
             gamma=model_config["focal_gamma"],
+            alpha=model_config["focal_alpha"],
+            class_weights=model_config["class_weights"],
             border_layer_weights=model_config["border_layer_weights"],
+            border_thickness=model_config["border_thickness"],
+            epsilon=model_config["loss_epsilon"],
         )
 
     def _save_split_visualizations(

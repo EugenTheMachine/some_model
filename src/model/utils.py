@@ -56,7 +56,11 @@ DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
         "dice_weight": 1.0,
         "focal_weight": 1.0,
         "focal_gamma": 2.0,
-        "border_layer_weights": [1.0, 0.85, 0.75],
+        "focal_alpha": None,
+        "class_weights": [1.0, 1.0, 3.0],
+        "border_thickness": 2,
+        "border_layer_weights": [1.0, 0.85],
+        "loss_epsilon": 1e-6,
         "save_visualizations": False,
         "visualization_samples": 8,
     },
@@ -101,7 +105,11 @@ FLAT_OVERRIDE_SECTIONS = {
     "dice_weight": "model",
     "focal_weight": "model",
     "focal_gamma": "model",
+    "focal_alpha": "model",
+    "class_weights": "model",
+    "border_thickness": "model",
     "border_layer_weights": "model",
+    "loss_epsilon": "model",
     "save_visualizations": "model",
     "visualization_samples": "model",
     "optimizer_type": "optimizer",
@@ -248,13 +256,33 @@ def validate_config(config: Mapping[str, Any]) -> None:
     _require_finite(model["dice_weight"], "dice_weight", 0.0)
     _require_finite(model["focal_weight"], "focal_weight", 0.0)
     _require_finite(model["focal_gamma"], "focal_gamma", 0.0)
+    focal_alpha = model["focal_alpha"]
+    if focal_alpha is not None:
+        if isinstance(focal_alpha, (list, tuple)):
+            if len(focal_alpha) != 3:
+                raise ValueError("focal_alpha sequence must contain exactly three values.")
+            for alpha_val in focal_alpha:
+                _require_finite(alpha_val, "focal_alpha", 0.0)
+        else:
+            _require_finite(focal_alpha, "focal_alpha", 0.0)
+    class_weights = model["class_weights"]
+    if not isinstance(class_weights, (list, tuple, np.ndarray)) or len(class_weights) != 3:
+        raise ValueError("class_weights must be a 3-element sequence or numpy array.")
+    for weight_val in class_weights:
+        _require_finite(weight_val, "class_weights", 0.0)
+    _require_finite(model["loss_epsilon"], "loss_epsilon", 0.0)
+    if model["loss_epsilon"] <= 0:
+        raise ValueError("loss_epsilon must be positive.")
     if model["focal_weight"] + model["dice_weight"] <= 0:
         raise ValueError("focal_weight + dice_weight must be positive.")
+    _require_int(model["border_thickness"], "border_thickness", 1)
     if (
         not isinstance(model["border_layer_weights"], (list, tuple))
-        or len(model["border_layer_weights"]) != 3
+        or len(model["border_layer_weights"]) != model["border_thickness"]
     ):
-        raise ValueError("border_layer_weights must contain exactly three values.")
+        raise ValueError(
+            "border_layer_weights must contain exactly border_thickness values."
+        )
     for weight in model["border_layer_weights"]:
         _require_finite(weight, "border_layer_weight", 0.0)
     if not isinstance(model["save_visualizations"], bool):

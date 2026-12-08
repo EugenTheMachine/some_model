@@ -69,22 +69,25 @@ def test_build_unet_v2_targets_matches_per_instance_erosion_reference():
     mask[2:13, 2:13] = 50000
     # Touching large instance (10x10 -> M3 is 4x4).
     mask[2:12, 13:23] = 65535
-    # Small instance without interior after 3 erosions (5x5 -> M3 empty).
-    mask[18:23, 4:9] = 3
+    # Small instance without interior after 2 erosions (4x4 -> M2 empty).
+    mask[18:22, 4:8] = 3
     # Tiny 1x2 instance -> all outermost border layer.
     mask[25, 25:27] = 9
 
-    semantic, layer_map = build_unet_v2_targets(mask)
+    semantic, layer_map = build_unet_v2_targets(mask, border_thickness=3)
     ref_semantic, ref_layer_map = _brute_force_eroded_targets(mask)
 
     assert np.array_equal(semantic, ref_semantic)
     assert np.array_equal(layer_map, ref_layer_map)
     assert set(np.unique(semantic).tolist()) == {0, 1, 2}
-    # Small 5x5 cell has no interior pixels.
-    assert np.all(semantic[18:23, 4:9] == 2)
     # Touching interface columns 12 and 13 are outermost border layer 1.
     assert np.all(layer_map[2:12, 12] == 1)
     assert np.all(layer_map[2:12, 13] == 1)
+
+    # Default border_thickness=2 produces layers {0, 1, 2} and no interior for 4x4.
+    sem_2, lay_2 = build_unet_v2_targets(mask)
+    assert set(np.unique(lay_2).tolist()) == {0, 1, 2}
+    assert np.all(sem_2[18:22, 4:8] == 2)
 
 
 def test_unet_v2_loss_spatial_weights_and_gradients():
@@ -97,7 +100,7 @@ def test_unet_v2_loss_spatial_weights_and_gradients():
         focal_weight=1.0,
         dice_weight=1.0,
         gamma=2.0,
-        border_layer_weights=(1.0, 0.85, 0.75),
+        border_layer_weights=(1.0, 0.85),
     )
     loss = loss_fn(logits, mask)
     loss.backward()
@@ -107,11 +110,10 @@ def test_unet_v2_loss_spatial_weights_and_gradients():
     assert torch.count_nonzero(logits.grad) > 0
 
     # Verify exact focal + weighted Dice value against manual calculation.
-    semantic, layer_map = build_unet_v2_targets(mask)
+    semantic, layer_map = build_unet_v2_targets(mask, border_thickness=2)
     weights = torch.ones((1, 12, 12), dtype=torch.float32)
     weights[layer_map == 1] = 1.0
     weights[layer_map == 2] = 0.85
-    weights[layer_map == 3] = 0.75
 
     p = 1.0 / 3.0
     expected_focal = (((1.0 - p) ** 2.0) * (-np.log(p)) * weights).mean().item()
@@ -154,7 +156,7 @@ def test_unet_v2_dataset_and_dataloader_preprocess_and_augment():
     assert float(train_dataset.X[0].max()) <= 1.0
     assert train_dataset.Y[0].shape == (2, 512, 512)
     assert set(np.unique(train_dataset.Y[0][0]).tolist()) == {0, 1, 2}
-    assert set(np.unique(train_dataset.Y[0][1]).tolist()) == {0, 1, 2, 3}
+    assert set(np.unique(train_dataset.Y[0][1]).tolist()) == {0, 1, 2}
 
     loader = DataLoader(train_dataset, batch_size=2, collate_fn=collate_fn)
     batch_images, batch_labels, lengths = next(iter(loader))
@@ -175,7 +177,19 @@ def test_unet_v2_config_and_end_to_end_facade(tmp_path, monkeypatch):
     assert cfg["model"]["focal_weight"] == 1.0
     assert cfg["model"]["dice_weight"] == 1.0
     assert cfg["model"]["focal_gamma"] == 2.0
-    assert cfg["model"]["border_layer_weights"] == [1.0, 0.85, 0.75]
+    assert cfg["model"]["focal_alpha"] is None
+    assert cfg["model"]["border_thickness"] == 2
+    assert cfg["model"]["border_layer_weights"] == [1.0, 0.85]
+    assert cfg["model"]["loss_epsilon"] == pytest.approx(1e-6)
+
+    alpha_cfg = load_config(
+        overrides={
+            "focal_alpha": [0.25, 1.0, 2.0],
+            "loss_epsilon": 1e-5,
+        }
+    )
+    assert alpha_cfg["model"]["focal_alpha"] == [0.25, 1.0, 2.0]
+    assert alpha_cfg["model"]["loss_epsilon"] == pytest.approx(1e-5)
 
     data_dir = tmp_path / "data"
     for split in ("train", "val", "test"):

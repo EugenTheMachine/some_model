@@ -102,7 +102,10 @@ class UNetV2Loss(nn.Module):
         focal_weight: float = 1.0,
         dice_weight: float = 1.0,
         gamma: float = 2.0,
-        border_layer_weights: Sequence[float] = (1.0, 0.85, 0.75),
+        alpha: float | Sequence[float] | None = None,
+        class_weights: Sequence[float] | np.ndarray | None = None,
+        border_layer_weights: Sequence[float] = (1.0, 0.85),
+        border_thickness: int | None = None,
         *,
         epsilon: float = 1e-6,
     ) -> None:
@@ -116,8 +119,17 @@ class UNetV2Loss(nn.Module):
                 raise ValueError(f"{name} must be finite and non-negative.")
         if focal_weight + dice_weight <= 0:
             raise ValueError("focal_weight + dice_weight must be positive.")
-        if len(border_layer_weights) != 3:
-            raise ValueError("border_layer_weights must contain exactly 3 values.")
+        if not border_layer_weights:
+            raise ValueError("border_layer_weights must not be empty.")
+        effective_thickness = (
+            len(border_layer_weights) if border_thickness is None else int(border_thickness)
+        )
+        if effective_thickness < 1:
+            raise ValueError("border_thickness must be a positive integer.")
+        if len(border_layer_weights) != effective_thickness:
+            raise ValueError(
+                f"border_layer_weights must contain {effective_thickness} values."
+            )
         parsed_weights = [float(weight) for weight in border_layer_weights]
         if any(not math.isfinite(weight) or weight < 0 for weight in parsed_weights):
             raise ValueError("border_layer_weights must be finite and non-negative.")
@@ -127,7 +139,47 @@ class UNetV2Loss(nn.Module):
         self.focal_weight = float(focal_weight)
         self.dice_weight = float(dice_weight)
         self.gamma = float(gamma)
+        self.border_thickness = effective_thickness
         self.epsilon = float(epsilon)
+        self.alpha_scalar: float | None = None
+        alpha_tensor: torch.Tensor | None = None
+        if alpha is not None:
+            if isinstance(alpha, (int, float)) and not isinstance(alpha, bool):
+                alpha_val = float(alpha)
+                if not math.isfinite(alpha_val) or alpha_val < 0:
+                    raise ValueError("alpha must be finite and non-negative.")
+                self.alpha_scalar = alpha_val
+            elif isinstance(alpha, Sequence) and not isinstance(alpha, (str, bytes)):
+                if len(alpha) != 3:
+                    raise ValueError("alpha sequence must contain exactly 3 values.")
+                parsed_alpha = [float(value) for value in alpha]
+                if any(not math.isfinite(value) or value < 0 for value in parsed_alpha):
+                    raise ValueError("alpha values must be finite and non-negative.")
+                alpha_tensor = torch.tensor(parsed_alpha, dtype=torch.float32)
+            else:
+                raise TypeError("alpha must be None, a float, or a 3-element sequence.")
+        self.register_buffer("alpha_weights", alpha_tensor)
+        if class_weights is None:
+            parsed_class_weights = [1.0, 1.0, 1.0]
+        else:
+            if isinstance(class_weights, np.ndarray):
+                if class_weights.ndim != 1 or class_weights.shape[0] != 3:
+                    raise ValueError("class_weights must be a 1D array of length 3.")
+                parsed_class_weights = [float(value) for value in class_weights.tolist()]
+            elif isinstance(class_weights, Sequence) and not isinstance(
+                class_weights, (str, bytes)
+            ):
+                if len(class_weights) != 3:
+                    raise ValueError("class_weights sequence must contain exactly 3 values.")
+                parsed_class_weights = [float(value) for value in class_weights]
+            else:
+                raise TypeError("class_weights must be None, a 3-element sequence, or ndarray.")
+            if any(not math.isfinite(value) or value < 0 for value in parsed_class_weights):
+                raise ValueError("class_weights values must be finite and non-negative.")
+        self.register_buffer(
+            "class_weights",
+            torch.tensor(parsed_class_weights, dtype=torch.float32),
+        )
         self.register_buffer(
             "border_layer_weights",
             torch.tensor(parsed_weights, dtype=torch.float32),
@@ -135,19 +187,22 @@ class UNetV2Loss(nn.Module):
         self.last_components: dict[str, float] = {}
         self.epoch_components: dict[str, float] = {}
 
-    @staticmethod
     def _unpack_targets(
-        labels: torch.Tensor, device: torch.device
+        self, labels: torch.Tensor, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if labels.ndim == 4 and labels.shape[1] == 2:
             semantic = labels[:, 0].to(device=device, dtype=torch.int64)
             layer_map = labels[:, 1].to(device=device, dtype=torch.int64)
             if torch.any((semantic < -1) | (semantic > BORDER_CLASS)):
                 raise ValueError("Semantic targets must contain values in {-1, 0, 1, 2}.")
-            if torch.any((layer_map < -1) | (layer_map > 3)):
-                raise ValueError("Border layer targets must contain values in {-1, 0, 1, 2, 3}.")
+            if torch.any((layer_map < -1) | (layer_map > self.border_thickness)):
+                raise ValueError(
+                    f"Border layer targets must contain values in {{-1..{self.border_thickness}}}."
+                )
             return semantic, layer_map
-        semantic, layer_map = build_unet_v2_targets(labels)
+        semantic, layer_map = build_unet_v2_targets(
+            labels, border_thickness=self.border_thickness
+        )
         assert isinstance(semantic, torch.Tensor) and isinstance(layer_map, torch.Tensor)
         return (
             semantic.to(device=device, dtype=torch.int64),
@@ -182,9 +237,10 @@ class UNetV2Loss(nn.Module):
         )
         spatial_weights = torch.ones_like(semantic, dtype=torch.float32)
         is_border = semantic == BORDER_CLASS
-        spatial_weights[is_border & (layer_map == 1)] = layer_weights[0]
-        spatial_weights[is_border & (layer_map == 2)] = layer_weights[1]
-        spatial_weights[is_border & (layer_map == 3)] = layer_weights[2]
+        for layer_idx in range(1, self.border_thickness + 1):
+            spatial_weights[is_border & (layer_map == layer_idx)] = layer_weights[
+                layer_idx - 1
+            ]
 
         with torch.autocast(device_type=logits.device.type, enabled=False):
             logits_fp32 = logits.float()
@@ -194,6 +250,17 @@ class UNetV2Loss(nn.Module):
             log_p_t = log_probs.gather(1, safe_targets.unsqueeze(1)).squeeze(1)
             p_t = probs.gather(1, safe_targets.unsqueeze(1)).squeeze(1)
             focal_per_pixel = -((1.0 - p_t).clamp_min(0.0) ** self.gamma) * log_p_t
+            if self.alpha_weights is not None:
+                alpha_map = self.alpha_weights.to(
+                    device=logits.device, dtype=torch.float32
+                )[safe_targets]
+                focal_per_pixel = focal_per_pixel * alpha_map
+            elif self.alpha_scalar is not None:
+                focal_per_pixel = focal_per_pixel * self.alpha_scalar
+            class_weight_map = self.class_weights.to(
+                device=logits.device, dtype=torch.float32
+            )[safe_targets]
+            focal_per_pixel = focal_per_pixel * class_weight_map
 
             valid_float = valid.to(dtype=torch.float32)
             valid_count = valid_float.sum().clamp_min(1.0)
@@ -218,7 +285,15 @@ class UNetV2Loss(nn.Module):
                 den_border + self.epsilon
             )
 
-            dice_loss = 0.5 * (dice_loss_interior + dice_loss_border)
+            w_interior = float(self.class_weights[INTERIOR_CLASS].item())
+            w_border = float(self.class_weights[BORDER_CLASS].item())
+            dice_weight_sum = w_interior + w_border
+            if dice_weight_sum > 0:
+                dice_loss = (
+                    w_interior * dice_loss_interior + w_border * dice_loss_border
+                ) / dice_weight_sum
+            else:
+                dice_loss = 0.5 * (dice_loss_interior + dice_loss_border)
             total = self.focal_weight * focal_loss + self.dice_weight * dice_loss
 
         self.last_components = {

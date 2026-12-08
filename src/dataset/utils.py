@@ -481,15 +481,21 @@ def _erode_3x3(binary_mask: torch.Tensor) -> torch.Tensor:
 
 def build_unet_v2_targets(
     labels: torch.Tensor | np.ndarray,
+    border_thickness: int = 2,
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[np.ndarray, np.ndarray]:
-    """Derive 3-class semantic targets {0, 1, 2} and border layers {0, 1, 2, 3}.
+    """Derive 3-class semantic targets {0, 1, 2} and border layers {0..K}.
 
-    For each positive instance ``M0``, three consecutive 3x3 erosions produce
-    ``M1``, ``M2``, and ``M3``. Border layers are ``M0 - M1`` (layer 1,
-    outermost), ``M1 - M2`` (layer 2, second), and ``M2 - M3`` (layer 3,
-    innermost). Their union forms class ``2``, remaining pixels in ``M3`` form
-    class ``1``, and outside pixels form class ``0``.
+    For each positive instance ``M0``, ``K = border_thickness`` consecutive 3x3
+    erosions produce ``M1 .. MK``. Border layers are ``M_{i-1} - M_i`` (layer 1
+    outermost through layer ``K`` innermost). Their union forms class ``2``,
+    remaining pixels in ``MK`` form class ``1``, and outside pixels form class ``0``.
     """
+    if (
+        isinstance(border_thickness, bool)
+        or not isinstance(border_thickness, int)
+        or border_thickness < 1
+    ):
+        raise ValueError("border_thickness must be a positive integer.")
     was_numpy = isinstance(labels, np.ndarray)
     if was_numpy:
         if labels.dtype == np.bool_ or not np.issubdtype(labels.dtype, np.integer):
@@ -519,24 +525,24 @@ def build_unet_v2_targets(
         id_patches == label_map.unsqueeze(-1).unsqueeze(-1)
     ).all(dim=-1).all(dim=-1)
     m1 = m0 & same_instance
-    m2 = _erode_3x3(m1)
-    m3 = _erode_3x3(m2)
+    layers: list[torch.Tensor] = [m0 & ~m1]
+    current_mask = m1
+    for _ in range(border_thickness - 1):
+        next_mask = _erode_3x3(current_mask)
+        layers.append(current_mask & ~next_mask)
+        current_mask = next_mask
 
-    layer1 = m0 & ~m1
-    layer2 = m1 & ~m2
-    layer3 = m2 & ~m3
-    border = layer1 | layer2 | layer3
-    interior = m3
+    interior = current_mask
+    border = torch.zeros_like(m0, dtype=torch.bool)
+    layer_map = torch.zeros_like(label_map, dtype=torch.int64)
+    for layer_idx, layer_mask in enumerate(layers, start=1):
+        border |= layer_mask
+        layer_map[layer_mask] = layer_idx
 
     semantic = torch.zeros_like(label_map, dtype=torch.int64)
     semantic[interior] = 1
     semantic[border] = 2
     semantic[label_map < 0] = -1
-
-    layer_map = torch.zeros_like(label_map, dtype=torch.int64)
-    layer_map[layer1] = 1
-    layer_map[layer2] = 2
-    layer_map[layer3] = 3
     layer_map[label_map < 0] = -1
 
     if was_2d:
