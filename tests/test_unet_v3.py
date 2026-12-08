@@ -30,6 +30,21 @@ def test_unet_v3_random_512_input_and_foreground_only_clustering():
     assert set(torch.unique(instances).tolist()) == {1}
 
 
+def test_unet_v3_pads_non_divisible_shapes_and_crops_outputs():
+    """Unusual source dimensions remain aligned through the U-Net skip paths."""
+    model = UNetV3(
+        in_channels=1,
+        channels=(4, 8, 16, 32, 64),
+        embedding_dim=6,
+    ).eval()
+
+    with torch.no_grad():
+        outputs = model(torch.rand(1, 1, 29, 35))
+
+    assert outputs.semantic_logits.shape == (1, 1, 29, 35)
+    assert outputs.embeddings.shape == (1, 6, 29, 35)
+
+
 def test_unet_v3_discriminative_loss_ignores_background_embeddings():
     """Background pixels affect BCE but receive no embedding-loss gradients."""
     logits = torch.zeros((1, 1, 8, 8), requires_grad=True)

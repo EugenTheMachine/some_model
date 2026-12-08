@@ -6,6 +6,7 @@ from collections.abc import Sequence
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 
 class DoubleConv(nn.Module):
@@ -74,11 +75,11 @@ class SemanticSegmentationUNet(nn.Module):
             )
         if not inputs.is_floating_point():
             raise TypeError("Model input must be a floating-point tensor.")
-        if any(size % self.downsampling_factor for size in inputs.shape[-2:]):
-            raise ValueError(
-                "Input height and width must be divisible by "
-                f"{self.downsampling_factor}."
-            )
+        original_height, original_width = inputs.shape[-2:]
+        pad_height = (-original_height) % self.downsampling_factor
+        pad_width = (-original_width) % self.downsampling_factor
+        if pad_height or pad_width:
+            inputs = F.pad(inputs, (0, pad_width, 0, pad_height))
 
         skips: list[torch.Tensor] = []
         features = inputs
@@ -93,4 +94,4 @@ class SemanticSegmentationUNet(nn.Module):
         ):
             features = upconv(features)
             features = decoder(torch.cat((skip, features), dim=1))
-        return features
+        return features[..., :original_height, :original_width]
