@@ -46,39 +46,17 @@ DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
         "length_of_epoch": None,
     },
     "model": {
-        "model_name": "affinity_guided_mlp",
-        "num_classes": 2,
+        "model_name": "unet_v2",
+        "num_classes": 3,
         "freeze_backbone_epochs": 0,
         "pretrained_backbone": False,
         "dropout": 0.0,
         "input_channels": 1,
-        "backbone_channels": [64, 128, 256, 512, 1024],
         "unet_channels": [32, 64, 128, 256, 512],
-        "feature_channels": 32,
-        "num_slots": 32,
-        "embedding_dim": 8,
-        "assignment_dim": 64,
-        "matched_mask_weight": 0.0,
-        "mlp_channels": [64, 32],
-        "use_aggregation": True,
-        "recurrent_hidden_channels": 32,
-        "recurrent_iterations": 3,
-        "slot_iterations": 2,
-        "minimum_instance_area": 0,
-        "foreground_threshold": 0.5,
-        "peak_min_distance": 5,
-        "peak_min_height": None,
-        "peak_prominence": None,
-        "gaussian_sigma": 0.0,
-        "connectivity": 8,
-        "center_distance_threshold": 0.35,
-        "boundary_distance_threshold": 0.5,
-        "minimum_marker_area": 1,
-        "boundary_radius": 1,
-        "boundary_neighborhood": 8,
-        "cross_entropy_weight": 1.0,
         "dice_weight": 1.0,
-        "class_weights": [1.0, 1.0, 1.0],
+        "focal_weight": 1.0,
+        "focal_gamma": 2.0,
+        "border_layer_weights": [1.0, 0.85, 0.75],
         "save_visualizations": False,
         "visualization_samples": 8,
     },
@@ -119,40 +97,13 @@ FLAT_OVERRIDE_SECTIONS = {
     "pretrained_backbone": "model",
     "dropout": "model",
     "input_channels": "model",
-    "backbone_channels": "model",
     "unet_channels": "model",
-    "feature_channels": "model",
-    "num_slots": "model",
-    "embedding_dim": "model",
-    "assignment_dim": "model",
-    "matched_mask_weight": "model",
-    "mlp_channels": "model",
-    "use_aggregation": "model",
-    "recurrent_hidden_channels": "model",
-    "recurrent_iterations": "model",
-    "recurrent_hidden_dim": "model",
-    "hidden_channels": "model",
-    "slot_iterations": "model",
-    "minimum_instance_area": "model",
-    "foreground_threshold": "model",
-    "peak_min_distance": "model",
-    "peak_min_height": "model",
-    "peak_prominence": "model",
-    "gaussian_sigma": "model",
-    "connectivity": "model",
-    "center_distance_threshold": "model",
-    "boundary_distance_threshold": "model",
-    "minimum_marker_area": "model",
-    "min_component_area": "model",
-    "boundary_radius": "model",
-    "boundary_neighborhood": "model",
-    "cross_entropy_weight": "model",
     "dice_weight": "model",
-    "class_weights": "model",
+    "focal_weight": "model",
+    "focal_gamma": "model",
+    "border_layer_weights": "model",
     "save_visualizations": "model",
     "visualization_samples": "model",
-    "num_recurrent_iterations": "model",
-    "slot_update_iterations": "model",
     "optimizer_type": "optimizer",
     "learning_rate": "optimizer",
     "weight_decay": "optimizer",
@@ -285,102 +236,34 @@ def validate_config(config: Mapping[str, Any]) -> None:
     if training["length_of_epoch"] is not None:
         _require_int(training["length_of_epoch"], "length_of_epoch", 1)
 
-    if model["model_name"] not in {
-        "dela_net",
-        "discriminative_embedding_learned_assignment",
-        "affinity_guided_mlp",
-        "affinity_guided_recurrent",
-        "affinity_guided_recurrent_instance_segmentation",
-        "affinity_guided_recurrent_net",
-        "affinity_guided_recurrent_unet",
-        "instanseg_unet",
-        "semantic_unet",
-        "distance_transform_watershed",
-        "unet_distance_transform_watershed",
-        "UNet_DistanceTransform_Watershed",
-        "learned_distance_watershed",
-        "unet_learned_distance_watershed",
-        "UNet_LearnedDistance_Watershed",
-        "unet_3class_cc",
-        "unet_3class_cc_interior_baseline",
-        "three_class_cc",
-        "three_class_connected_components",
-        "UNet_3Class_CC",
-    }:
-        raise ValueError(f"Unsupported model_name: {model['model_name']!r}")
-    for key in (
-        "num_classes",
-        "input_channels",
-        "feature_channels",
-        "num_slots",
-        "embedding_dim",
-        "assignment_dim",
-    ):
-        _require_int(model[key], key, 1)
-    _require_finite(model["matched_mask_weight"], "matched_mask_weight", 0.0)
-    if "min_component_area" in model:
-        model["minimum_instance_area"] = model.pop("min_component_area")
-    if "recurrent_hidden_dim" in model:
-        model["recurrent_hidden_channels"] = model.pop("recurrent_hidden_dim")
-    if "hidden_channels" in model:
-        model["recurrent_hidden_channels"] = model.pop("hidden_channels")
-    if "num_recurrent_iterations" in model:
-        model["recurrent_iterations"] = model.pop("num_recurrent_iterations")
-    if "slot_update_iterations" in model:
-        model["slot_iterations"] = model.pop("slot_update_iterations")
-    for key in (
-        "recurrent_hidden_channels",
-        "recurrent_iterations",
-        "slot_iterations",
-    ):
-        _require_int(model[key], key, 1)
-    _require_int(model["minimum_instance_area"], "minimum_instance_area", 0)
-    _require_int(model["boundary_radius"], "boundary_radius", 1)
-    _require_int(model["boundary_neighborhood"], "boundary_neighborhood", 8)
-    if model["boundary_neighborhood"] != 8:
-        raise ValueError("boundary_neighborhood must be 8.")
-    _require_finite(model["cross_entropy_weight"], "cross_entropy_weight", 0.0)
+    if model["model_name"] not in {"unet_v2", "unetv2", "UNetV2"}:
+        raise ValueError(
+            f"Unsupported or deprecated model_name: {model['model_name']!r}. "
+            "Only 'unet_v2' is supported."
+        )
+    _require_int(model["num_classes"], "num_classes", 1)
+    if model["num_classes"] != 3:
+        raise ValueError("unet_v2 requires num_classes == 3.")
+    _require_int(model["input_channels"], "input_channels", 1)
     _require_finite(model["dice_weight"], "dice_weight", 0.0)
-    if model["cross_entropy_weight"] + model["dice_weight"] <= 0:
-        raise ValueError("cross_entropy_weight + dice_weight must be positive.")
+    _require_finite(model["focal_weight"], "focal_weight", 0.0)
+    _require_finite(model["focal_gamma"], "focal_gamma", 0.0)
+    if model["focal_weight"] + model["dice_weight"] <= 0:
+        raise ValueError("focal_weight + dice_weight must be positive.")
     if (
-        not isinstance(model["class_weights"], (list, tuple))
-        or len(model["class_weights"]) != 3
+        not isinstance(model["border_layer_weights"], (list, tuple))
+        or len(model["border_layer_weights"]) != 3
     ):
-        raise ValueError("class_weights must contain exactly three values.")
-    for weight in model["class_weights"]:
-        _require_finite(weight, "class_weight", 0.0)
-    if sum(model["class_weights"]) <= 0:
-        raise ValueError("At least one class weight must be positive.")
+        raise ValueError("border_layer_weights must contain exactly three values.")
+    for weight in model["border_layer_weights"]:
+        _require_finite(weight, "border_layer_weight", 0.0)
     if not isinstance(model["save_visualizations"], bool):
         raise ValueError("save_visualizations must be a boolean.")
     _require_int(model["visualization_samples"], "visualization_samples", 0)
-    _require_int(model["minimum_marker_area"], "minimum_marker_area", 1)
-    _require_int(model["peak_min_distance"], "peak_min_distance", 1)
-    _require_int(model["connectivity"], "connectivity", 4)
-    if model["connectivity"] not in {4, 8}:
-        raise ValueError("connectivity must be either 4 or 8.")
-    _require_finite(
-        model["foreground_threshold"], "foreground_threshold", 0.0, 1.0
-    )
-    for key in ("center_distance_threshold", "boundary_distance_threshold"):
-        _require_finite(model[key], key, 0.0, 1.0)
-    _require_finite(model["gaussian_sigma"], "gaussian_sigma", 0.0)
-    for key in ("peak_min_height", "peak_prominence"):
-        value = model[key]
-        if value is not None:
-            _require_finite(value, key, 0.0)
     _require_int(model["freeze_backbone_epochs"], "freeze_backbone_epochs", 0)
     _require_finite(model["dropout"], "dropout", 0.0, 1.0)
     if model["dropout"] == 1:
         raise ValueError("dropout must be less than 1.")
-    if (
-        not isinstance(model["backbone_channels"], (list, tuple))
-        or len(model["backbone_channels"]) < 2
-    ):
-        raise ValueError("backbone_channels must contain at least two widths.")
-    for channel in model["backbone_channels"]:
-        _require_int(channel, "backbone channel", 1)
     if (
         not isinstance(model["unet_channels"], (list, tuple))
         or len(model["unet_channels"]) < 2
@@ -388,35 +271,12 @@ def validate_config(config: Mapping[str, Any]) -> None:
         raise ValueError("unet_channels must contain at least two widths.")
     for channel in model["unet_channels"]:
         _require_int(channel, "U-Net channel", 1)
-    if model["model_name"] in {
-        "semantic_unet",
-        "distance_transform_watershed",
-        "unet_distance_transform_watershed",
-        "UNet_DistanceTransform_Watershed",
-        "learned_distance_watershed",
-        "unet_learned_distance_watershed",
-        "UNet_LearnedDistance_Watershed",
-        "unet_3class_cc",
-        "unet_3class_cc_interior_baseline",
-        "three_class_cc",
-        "three_class_connected_components",
-        "UNet_3Class_CC",
-    }:
-        downsampling_factor = 2 ** (len(model["unet_channels"]) - 1)
-        if preprocessing["imgsz"] % downsampling_factor:
-            raise ValueError(
-                "imgsz must be divisible by the semantic U-Net downsampling factor "
-                f"({downsampling_factor})."
-            )
-    if (
-        not isinstance(model["mlp_channels"], (list, tuple))
-        or len(model["mlp_channels"]) != 2
-    ):
-        raise ValueError("mlp_channels must contain exactly two values.")
-    for channel in model["mlp_channels"]:
-        _require_int(channel, "MLP channel", 1)
-    if not isinstance(model["use_aggregation"], bool):
-        raise ValueError("use_aggregation must be a boolean.")
+    downsampling_factor = 2 ** (len(model["unet_channels"]) - 1)
+    if preprocessing["imgsz"] % downsampling_factor:
+        raise ValueError(
+            "imgsz must be divisible by the U-Net downsampling factor "
+            f"({downsampling_factor})."
+        )
     if not isinstance(model["pretrained_backbone"], bool):
         raise ValueError("pretrained_backbone must be a boolean.")
 

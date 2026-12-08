@@ -26,38 +26,17 @@ training:
   length_of_epoch: null
 
 model:
-  model_name: affinity_guided_mlp
-  num_classes: 2
+  model_name: unet_v2
+  num_classes: 3
   freeze_backbone_epochs: 0
   pretrained_backbone: false
   dropout: 0.0
   input_channels: 1
-  backbone_channels: [64, 128, 256, 512, 1024]
-  feature_channels: 32
-  num_slots: 32
-  embedding_dim: 8
-  assignment_dim: 64
-  matched_mask_weight: 0.0
-  mlp_channels: [64, 32]
-  use_aggregation: true
-  recurrent_hidden_channels: 32
-  recurrent_iterations: 3
-  slot_iterations: 2
-  minimum_instance_area: 0
-  foreground_threshold: 0.5
-  peak_min_distance: 5
-  peak_min_height: null
-  peak_prominence: null
-  gaussian_sigma: 0.0
-  connectivity: 8
-  center_distance_threshold: 0.35
-  boundary_distance_threshold: 0.5
-  minimum_marker_area: 1
-  boundary_radius: 1
-  boundary_neighborhood: 8
-  cross_entropy_weight: 1.0
+  unet_channels: [32, 64, 128, 256, 512]
   dice_weight: 1.0
-  class_weights: [1.0, 1.0, 1.0]
+  focal_weight: 1.0
+  focal_gamma: 2.0
+  border_layer_weights: [1.0, 0.85, 0.75]
   save_visualizations: false
   visualization_samples: 8
 

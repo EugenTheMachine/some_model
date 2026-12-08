@@ -14,7 +14,10 @@ import cv2
 import numpy as np
 import tifffile
 import torch
+import torch.nn.functional as F
 from skimage import io as skimage_io
+
+from .augmentations import _move_channel_axis
 
 SUPPORTED_EXTENSIONS = {".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp"}
 SUPPORTED_MODALITIES = {"Brightfield", "phase-contrast"}
@@ -395,3 +398,153 @@ def load_dataset_splits(
             if not images:
                 raise ValueError(f"The requested {split} .pth split is empty.")
     return packed
+
+
+def preprocess_unet_v2_image(
+    image: np.ndarray | torch.Tensor,
+    size: tuple[int, int] = (512, 512),
+) -> np.ndarray:
+    """Convert an image to grayscale, resize bilinearly, and normalize to [0.0, 1.0]."""
+    if len(size) != 2 or any(dimension <= 0 for dimension in size):
+        raise ValueError("size must contain two positive dimensions.")
+    target_size = (int(size[0]), int(size[1]))
+    if isinstance(image, torch.Tensor):
+        tensor = image.detach().cpu().to(dtype=torch.float32)
+    else:
+        tensor = torch.as_tensor(np.asarray(image), dtype=torch.float32)
+    if tensor.ndim == 2:
+        gray = tensor
+    elif tensor.ndim == 3:
+        chw = _move_channel_axis(tensor)
+        if chw.shape[0] == 1:
+            gray = chw[0]
+        elif chw.shape[0] == 3:
+            gray = chw[0] * 0.299 + chw[1] * 0.587 + chw[2] * 0.114
+        else:
+            gray = chw.mean(dim=0)
+    else:
+        raise ValueError(f"Expected 2D or 3D image; got shape {tuple(tensor.shape)}.")
+    if not torch.isfinite(gray).all():
+        raise ValueError("Input image contains NaN or infinity.")
+    if tuple(gray.shape) != target_size:
+        gray = F.interpolate(
+            gray.unsqueeze(0).unsqueeze(0),
+            size=target_size,
+            mode="bilinear",
+            align_corners=False,
+            antialias=True,
+        )[0, 0]
+    low = float(gray.min().item())
+    high = float(gray.max().item())
+    if high > low:
+        gray = (gray - low) / (high - low)
+    else:
+        gray = torch.zeros_like(gray)
+    gray = torch.clamp(gray, min=0.0, max=1.0)
+    return gray.numpy().astype(np.float32, copy=False)
+
+
+def resize_mask_nearest(
+    mask: np.ndarray | torch.Tensor,
+    size: tuple[int, int] = (512, 512),
+) -> np.ndarray:
+    """Resize a 2D integer instance map with nearest-neighbor interpolation."""
+    if len(size) != 2 or any(dimension <= 0 for dimension in size):
+        raise ValueError("size must contain two positive dimensions.")
+    target_size = (int(size[0]), int(size[1]))
+    if isinstance(mask, torch.Tensor):
+        tensor = mask.detach().cpu()
+    else:
+        tensor = torch.as_tensor(np.asarray(mask))
+    if tensor.dtype == torch.bool or torch.is_floating_point(tensor):
+        raise TypeError("Instance labels must use an integer dtype.")
+    if tensor.ndim == 3 and tensor.shape[0] == 1:
+        tensor = tensor[0]
+    elif tensor.ndim != 2:
+        raise ValueError(f"Expected 2D instance mask; got shape {tuple(tensor.shape)}.")
+    if tuple(tensor.shape) != target_size:
+        tensor = torch.round(
+            F.interpolate(
+                tensor.unsqueeze(0).unsqueeze(0).to(dtype=torch.float64),
+                size=target_size,
+                mode="nearest",
+            )[0, 0]
+        )
+    return tensor.to(dtype=torch.int32).numpy().astype(np.int32, copy=False)
+
+
+def _erode_3x3(binary_mask: torch.Tensor) -> torch.Tensor:
+    padded = F.pad(binary_mask, (1, 1, 1, 1), value=False)
+    patches = padded.unfold(1, 3, 1).unfold(2, 3, 1)
+    return patches.all(dim=-1).all(dim=-1)
+
+
+def build_unet_v2_targets(
+    labels: torch.Tensor | np.ndarray,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[np.ndarray, np.ndarray]:
+    """Derive 3-class semantic targets {0, 1, 2} and border layers {0, 1, 2, 3}.
+
+    For each positive instance ``M0``, three consecutive 3x3 erosions produce
+    ``M1``, ``M2``, and ``M3``. Border layers are ``M0 - M1`` (layer 1,
+    outermost), ``M1 - M2`` (layer 2, second), and ``M2 - M3`` (layer 3,
+    innermost). Their union forms class ``2``, remaining pixels in ``M3`` form
+    class ``1``, and outside pixels form class ``0``.
+    """
+    was_numpy = isinstance(labels, np.ndarray)
+    if was_numpy:
+        if labels.dtype == np.bool_ or not np.issubdtype(labels.dtype, np.integer):
+            raise TypeError("Instance labels must use an integer dtype.")
+        tensor = torch.from_numpy(labels.astype(np.int64, copy=False))
+    elif isinstance(labels, torch.Tensor):
+        if labels.dtype == torch.bool or labels.is_floating_point():
+            raise TypeError("Instance labels must use an integer dtype.")
+        tensor = labels.to(dtype=torch.int64)
+    else:
+        raise TypeError("Labels must be a NumPy array or PyTorch tensor.")
+
+    was_2d = tensor.ndim == 2
+    if was_2d:
+        label_map = tensor.unsqueeze(0)
+    elif tensor.ndim == 4 and tensor.shape[1] == 1:
+        label_map = tensor[:, 0]
+    elif tensor.ndim == 3:
+        label_map = tensor
+    else:
+        raise ValueError("Labels must have shape (H, W), (N, H, W), or (N, 1, H, W).")
+
+    m0 = label_map > 0
+    padded_ids = F.pad(label_map, (1, 1, 1, 1), value=0)
+    id_patches = padded_ids.unfold(1, 3, 1).unfold(2, 3, 1)
+    same_instance = (
+        id_patches == label_map.unsqueeze(-1).unsqueeze(-1)
+    ).all(dim=-1).all(dim=-1)
+    m1 = m0 & same_instance
+    m2 = _erode_3x3(m1)
+    m3 = _erode_3x3(m2)
+
+    layer1 = m0 & ~m1
+    layer2 = m1 & ~m2
+    layer3 = m2 & ~m3
+    border = layer1 | layer2 | layer3
+    interior = m3
+
+    semantic = torch.zeros_like(label_map, dtype=torch.int64)
+    semantic[interior] = 1
+    semantic[border] = 2
+    semantic[label_map < 0] = -1
+
+    layer_map = torch.zeros_like(label_map, dtype=torch.int64)
+    layer_map[layer1] = 1
+    layer_map[layer2] = 2
+    layer_map[layer3] = 3
+    layer_map[label_map < 0] = -1
+
+    if was_2d:
+        semantic = semantic[0]
+        layer_map = layer_map[0]
+    if was_numpy:
+        return (
+            semantic.cpu().numpy().astype(np.int32, copy=False),
+            layer_map.cpu().numpy().astype(np.int32, copy=False),
+        )
+    return semantic, layer_map

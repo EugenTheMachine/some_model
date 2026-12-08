@@ -146,6 +146,9 @@ class Augmentations:
         mode: str = "train",
         augmentation_type: str = "minimal",
         modality: str | None = None,
+        *,
+        skip_normalization: bool = False,
+        preserve_label_values: bool = False,
     ) -> None:
         if mode not in {"train", "test"}:
             raise ValueError("mode must be either 'train' or 'test'.")
@@ -155,6 +158,8 @@ class Augmentations:
         self.channel_invariant = channel_invariant
         self.mode = mode
         self.modality = modality
+        self.skip_normalization = bool(skip_normalization)
+        self.preserve_label_values = bool(preserve_label_values)
         self.augmentation_dict = augmentation_dict or get_augmentation_dict(
             dim_in, 0.2, augmentation_type=augmentation_type
         )
@@ -209,7 +214,7 @@ class Augmentations:
                 "normalize_HE_stains",
                 "extract_hematoxylin_stain",
             }:
-                if normalized:
+                if self.skip_normalization or normalized:
                     continue
                 previous_image = current_image
                 current_image, current_labels = getattr(self, transform_name)(
@@ -251,7 +256,9 @@ class Augmentations:
             current_image, current_labels = self._resize_crop_pad(
                 current_image, current_labels, modality
             )
-        if current_image.var() > 1e2:
+        if self.skip_normalization:
+            current_image = torch.clamp(current_image, min=0.0, max=1.0)
+        elif current_image.var() > 1e2:
             current_image = torch.clamp(current_image, min=-1, max=5)
         if not torch.isfinite(current_image).all():
             raise ValueError("Augmentation produced invalid image values.")
@@ -300,7 +307,7 @@ class Augmentations:
             else:
                 raise ValueError("Labels must be a 2D instance map.")
             label_tensor = label_tensor.to(dtype=torch.int32)
-            if not torch.any(label_tensor == -1):
+            if not self.preserve_label_values and not torch.any(label_tensor == -1):
                 ids = torch.unique(label_tensor)
                 positive_ids = ids[ids > 0]
                 remapped = torch.zeros_like(label_tensor)
