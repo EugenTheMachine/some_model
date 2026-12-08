@@ -21,6 +21,12 @@ from .unet_v2 import (
     eval_unet_v2_epoch,
     save_unet_v2_visualizations,
 )
+from .unet_v3 import (
+    UNetV3,
+    UNetV3Loss,
+    eval_unet_v3_epoch,
+    save_unet_v3_visualizations,
+)
 from .utils import (
     DEFAULT_CONFIG_PATH,
     PROJECT_ROOT,
@@ -41,6 +47,7 @@ UNET_V2_NAMES = {
     "unetv2",
     "UNetV2",
 }
+UNET_V3_NAMES = {"unet_v3", "unetv3", "UNetV3"}
 
 
 class InstanSegModel:
@@ -135,14 +142,19 @@ class InstanSegModel:
             )
         return config
 
-    def _build_model(self, config: Mapping[str, Any] | None = None) -> UNetV2:
-        """Construct the UNetV2 model selected by configuration."""
+    def _build_model(self, config: Mapping[str, Any] | None = None) -> nn.Module:
+        """Construct the selected U-Net model."""
         effective = config or self.config
         model_config = effective["model"]
-        if model_config["model_name"] not in UNET_V2_NAMES:
-            raise ValueError(
-                f"Unsupported or deprecated model_name: {model_config['model_name']!r}."
+        model_name = model_config["model_name"]
+        if model_name in UNET_V3_NAMES:
+            return UNetV3(
+                in_channels=model_config["input_channels"],
+                channels=model_config["unet_channels"],
+                embedding_dim=effective["unet_v3_loss"]["embedding_dim"],
             )
+        if model_name not in UNET_V2_NAMES:
+            raise ValueError(f"Unsupported or deprecated model_name: {model_name!r}.")
         return UNetV2(
             in_channels=model_config["input_channels"],
             channels=model_config["unet_channels"],
@@ -166,6 +178,7 @@ class InstanSegModel:
         }
         splits = load_dataset_splits(data_config)
         size = (config["preprocessing"]["imgsz"],) * 2
+        is_unet_v3 = config["model"]["model_name"] in UNET_V3_NAMES
         datasets: dict[str, Any] = {}
         for split_name, split_data in splits.items():
             images, masks, metadata = split_data
@@ -183,7 +196,7 @@ class InstanSegModel:
                 mode="train" if training and split_name == "train" else "test",
                 augmentation_type=config["preprocessing"]["augmentation_type"],
                 channel_invariant=config["preprocessing"]["dim_in"] == 1,
-                target_mode="unet_v2",
+                target_mode="instance" if is_unet_v3 else "unet_v2",
                 border_thickness=config["model"]["border_thickness"],
             )
         return splits, datasets
@@ -278,7 +291,12 @@ class InstanSegModel:
         self.logger.info("Data loaders and preprocessing initialized.")
 
         self.model = self._build_model(config).to(self.device)
-        loss_fn = self._build_unet_v2_loss(config["model"])
+        is_unet_v3 = config["model"]["model_name"] in UNET_V3_NAMES
+        loss_fn = (
+            self._build_unet_v3_loss(config["unet_v3_loss"])
+            if is_unet_v3
+            else self._build_unet_v2_loss(config["model"])
+        )
 
         base_lr = config["optimizer"]["learning_rate"]
         optimizer_config = config["optimizer"]
@@ -385,14 +403,26 @@ class InstanSegModel:
             record: dict[str, Any] = {
                 "epoch": epoch,
                 "train_loss": train_loss,
-                "train_focal_loss": float(component_values.get("focal_loss", 0.0)),
-                "train_dice_loss": float(component_values.get("dice_loss", 0.0)),
                 "val_loss": None,
-                "val_focal_loss": None,
-                "val_dice_loss": None,
                 "train_time": train_time,
                 "learning_rate": float(optimizer.param_groups[-1]["lr"]),
             }
+            if is_unet_v3:
+                record.update(
+                    {
+                        f"train_{name}": float(value)
+                        for name, value in component_values.items()
+                    }
+                )
+            else:
+                record["train_focal_loss"] = float(
+                    component_values.get("focal_loss", 0.0)
+                )
+                record["train_dice_loss"] = float(
+                    component_values.get("dice_loss", 0.0)
+                )
+                record["val_focal_loss"] = None
+                record["val_dice_loss"] = None
             if self.device.type == "cuda":
                 record["peak_gpu_memory_mb"] = float(
                     torch.cuda.max_memory_allocated(self.device) / (1024 ** 2)
@@ -400,20 +430,40 @@ class InstanSegModel:
             improved = False
             if validate:
                 self.logger.info("Validation starting for epoch %d", epoch)
-                validation = eval_unet_v2_epoch(
-                    self.model,
-                    self.device,
-                    loaders["val"],
-                    loss_fn,
-                    amp=amp_enabled,
-                    progress_description="Validation",
-                )
-                record["val_loss"] = validation["loss"]
-                record["val_focal_loss"] = validation["focal_loss"]
-                record["val_dice_loss"] = validation["dice_loss"]
-                for key, value in validation.items():
-                    if key.startswith("class_"):
-                        record[key] = value
+                if is_unet_v3:
+                    assert isinstance(self.model, UNetV3)
+                    assert isinstance(loss_fn, UNetV3Loss)
+                    validation = eval_unet_v3_epoch(
+                        self.model,
+                        self.device,
+                        loaders["val"],
+                        loss_fn,
+                        amp=amp_enabled,
+                        progress_description="Validation",
+                    )
+                    record.update(
+                        {
+                            f"val_{name}": value
+                            for name, value in validation.items()
+                        }
+                    )
+                else:
+                    assert isinstance(self.model, UNetV2)
+                    assert isinstance(loss_fn, UNetV2Loss)
+                    validation = eval_unet_v2_epoch(
+                        self.model,
+                        self.device,
+                        loaders["val"],
+                        loss_fn,
+                        amp=amp_enabled,
+                        progress_description="Validation",
+                    )
+                    record["val_loss"] = validation["loss"]
+                    record["val_focal_loss"] = validation["focal_loss"]
+                    record["val_dice_loss"] = validation["dice_loss"]
+                    for key, value in validation.items():
+                        if key.startswith("class_"):
+                            record[key] = value
                 self.logger.info("Validation metrics: %s", validation)
                 if validation["loss"] < best_val_loss:
                     best_val_loss = validation["loss"]
@@ -442,7 +492,7 @@ class InstanSegModel:
             }
             for path in (checkpoint_dir / "last.pt", run_dir / "last.pt"):
                 save_checkpoint(path, checkpoint)
-            if validate:
+            if validate and not is_unet_v3:
                 self.logger.info(
                     "Epoch %d | train: total=%.6f focal=%.6f dice=%.6f | "
                     "val: total=%.6f focal=%.6f dice=%.6f | "
@@ -465,6 +515,13 @@ class InstanSegModel:
                     record["class_2_f1"],
                     record["class_2_accuracy"],
                     record["class_2_iou"],
+                )
+            elif is_unet_v3:
+                self.logger.info(
+                    "Epoch %d | train loss=%.6f | val metrics=%s",
+                    epoch,
+                    record["train_loss"],
+                    {key: value for key, value in record.items() if key.startswith("val_")},
                 )
             else:
                 self.logger.info(
@@ -494,14 +551,28 @@ class InstanSegModel:
             self.model.load_state_dict(final_checkpoint["model_state_dict"])
         if loaders.get("test") is not None:
             self.logger.info("Final test evaluation starting.")
-            test_results = eval_unet_v2_epoch(
-                self.model,
-                self.device,
-                loaders["test"],
-                loss_fn,
-                amp=amp_enabled,
-                progress_description="Test",
-            )
+            if is_unet_v3:
+                assert isinstance(self.model, UNetV3)
+                assert isinstance(loss_fn, UNetV3Loss)
+                test_results = eval_unet_v3_epoch(
+                    self.model,
+                    self.device,
+                    loaders["test"],
+                    loss_fn,
+                    amp=amp_enabled,
+                    progress_description="Test",
+                )
+            else:
+                assert isinstance(self.model, UNetV2)
+                assert isinstance(loss_fn, UNetV2Loss)
+                test_results = eval_unet_v2_epoch(
+                    self.model,
+                    self.device,
+                    loaders["test"],
+                    loss_fn,
+                    amp=amp_enabled,
+                    progress_description="Test",
+                )
             (run_dir / "test_metrics.json").write_text(
                 json.dumps(test_results, indent=2), encoding="utf-8"
             )
@@ -535,6 +606,11 @@ class InstanSegModel:
             border_thickness=model_config["border_thickness"],
             epsilon=model_config["loss_epsilon"],
         )
+
+    @staticmethod
+    def _build_unet_v3_loss(loss_config: Mapping[str, Any]) -> UNetV3Loss:
+        """Build the configured binary semantic and contrastive embedding loss."""
+        return UNetV3Loss(**loss_config)
 
     def _save_split_visualizations(
         self,
@@ -578,15 +654,25 @@ class InstanSegModel:
                 else f"{split}_{idx:04d}"
                 for idx, meta in enumerate(split_data[split][2])
             ]
-            assert isinstance(self.model, UNetV2)
-            saved[split] = save_unet_v2_visualizations(
-                self.model,
-                self.device,
-                loader,
-                vis_root / split,
-                max_samples=limit,
-                image_names=names,
-            )
+            if isinstance(self.model, UNetV3):
+                saved[split] = save_unet_v3_visualizations(
+                    self.model,
+                    self.device,
+                    loader,
+                    vis_root / split,
+                    max_samples=limit,
+                    image_names=names,
+                )
+            else:
+                assert isinstance(self.model, UNetV2)
+                saved[split] = save_unet_v2_visualizations(
+                    self.model,
+                    self.device,
+                    loader,
+                    vis_root / split,
+                    max_samples=limit,
+                    image_names=names,
+                )
         return saved
 
     def save_visualizations(
@@ -652,8 +738,17 @@ class InstanSegModel:
                     raise ValueError("Checkpoint has no model_state_dict.")
                 self.model.load_state_dict(state)
         self.model.eval()
-        assert isinstance(self.model, UNetV2)
         amp_enabled = config["training"]["amp"] and self.device.type == "cuda"
+        if isinstance(self.model, UNetV3):
+            return eval_unet_v3_epoch(
+                self.model,
+                self.device,
+                loaders[subset],
+                self._build_unet_v3_loss(config["unet_v3_loss"]),
+                amp=amp_enabled,
+                progress_description=subset.capitalize(),
+            )
+        assert isinstance(self.model, UNetV2)
         return eval_unet_v2_epoch(
             self.model,
             self.device,

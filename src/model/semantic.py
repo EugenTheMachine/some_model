@@ -64,6 +64,10 @@ class SemanticSegmentationUNet(nn.Module):
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         """Return one foreground logit per input pixel."""
+        return self.output(self.forward_features(inputs))
+
+    def forward_features(self, inputs: torch.Tensor) -> torch.Tensor:
+        """Return the final decoder feature map before the output projection."""
         if inputs.ndim != 4 or inputs.shape[1] != self.input_channels:
             raise ValueError(
                 f"Input must have shape (N, {self.input_channels}, H, W)."
@@ -89,4 +93,4 @@ class SemanticSegmentationUNet(nn.Module):
         ):
             features = upconv(features)
             features = decoder(torch.cat((skip, features), dim=1))
-        return self.output(features)
+        return features

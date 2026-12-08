@@ -5,6 +5,7 @@ monai
 Pillow
 PyYAML
 scikit-image
+scikit-learn
 scipy
 tifffile
 torch

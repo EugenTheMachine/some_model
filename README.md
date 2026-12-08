@@ -21,6 +21,14 @@ Select `model_name="semantic_unet"` and configure `unet_channels` to train it
 through the same data-loading and checkpointing facade. In this mode, all
 nonzero ground-truth mask pixels are converted to foreground value 1.
 
+`unet_v3` uses the UNetV2 encoder-decoder with a binary foreground head and a
+configurable pixel-embedding head (16 dimensions by default). Its
+instance-discriminative loss pulls pixels of each instance together and pushes
+different instances apart; `predict_instances` clusters embeddings only at
+pixels selected as foreground by the semantic head. Configure embedding size
+and objective weights/margins in the `unet_v3_loss` section of
+[`src/config.yaml`](./src/config.yaml).
+
 The distance-transform watershed baseline is available as
 `model_name="distance_transform_watershed"` (also
 `UNet_DistanceTransform_Watershed`). It uses the classical U-Net for binary

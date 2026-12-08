@@ -64,6 +64,16 @@ DEFAULT_CONFIG: dict[str, dict[str, Any]] = {
         "save_visualizations": False,
         "visualization_samples": 8,
     },
+    "unet_v3_loss": {
+        "embedding_dim": 16,
+        "semantic_weight": 1.0,
+        "variance_weight": 1.0,
+        "distance_weight": 1.0,
+        "regularization_weight": 0.001,
+        "delta_variance": 0.5,
+        "delta_distance": 1.5,
+        "epsilon": 1e-6,
+    },
     "optimizer": {
         "type": "AdamW",
         "learning_rate": 0.001,
@@ -112,6 +122,14 @@ FLAT_OVERRIDE_SECTIONS = {
     "loss_epsilon": "model",
     "save_visualizations": "model",
     "visualization_samples": "model",
+    "embedding_dim": "unet_v3_loss",
+    "semantic_weight": "unet_v3_loss",
+    "variance_weight": "unet_v3_loss",
+    "distance_weight": "unet_v3_loss",
+    "regularization_weight": "unet_v3_loss",
+    "delta_variance": "unet_v3_loss",
+    "delta_distance": "unet_v3_loss",
+    "epsilon": "unet_v3_loss",
     "optimizer_type": "optimizer",
     "learning_rate": "optimizer",
     "weight_decay": "optimizer",
@@ -179,13 +197,21 @@ def _require_finite(value: Any, name: str, minimum: float, maximum: float | None
 
 def validate_config(config: Mapping[str, Any]) -> None:
     """Reject invalid configuration values before creating expensive resources."""
-    required_sections = {"meta", "preprocessing", "training", "model", "optimizer"}
+    required_sections = {
+        "meta",
+        "preprocessing",
+        "training",
+        "model",
+        "unet_v3_loss",
+        "optimizer",
+    }
     if not required_sections.issubset(config):
         raise ValueError("Configuration is missing required sections.")
     meta = config["meta"]
     preprocessing = config["preprocessing"]
     training = config["training"]
     model = config["model"]
+    unet_v3_loss = config["unet_v3_loss"]
     optimizer = config["optimizer"]
 
     if not isinstance(meta.get("data_dir"), (str, Path)) or not str(meta["data_dir"]):
@@ -244,47 +270,79 @@ def validate_config(config: Mapping[str, Any]) -> None:
     if training["length_of_epoch"] is not None:
         _require_int(training["length_of_epoch"], "length_of_epoch", 1)
 
-    if model["model_name"] not in {"unet_v2", "unetv2", "UNetV2"}:
+    if model["model_name"] not in {
+        "unet_v2",
+        "unetv2",
+        "UNetV2",
+        "unet_v3",
+        "unetv3",
+        "UNetV3",
+    }:
         raise ValueError(
             f"Unsupported or deprecated model_name: {model['model_name']!r}. "
-            "Only 'unet_v2' is supported."
+            "Supported models are 'unet_v2' and 'unet_v3'."
         )
     _require_int(model["num_classes"], "num_classes", 1)
-    if model["num_classes"] != 3:
+    is_unet_v3 = model["model_name"] in {"unet_v3", "unetv3", "UNetV3"}
+    if not is_unet_v3 and model["num_classes"] != 3:
         raise ValueError("unet_v2 requires num_classes == 3.")
     _require_int(model["input_channels"], "input_channels", 1)
-    _require_finite(model["dice_weight"], "dice_weight", 0.0)
-    _require_finite(model["focal_weight"], "focal_weight", 0.0)
-    _require_finite(model["focal_gamma"], "focal_gamma", 0.0)
-    focal_alpha = model["focal_alpha"]
-    if focal_alpha is not None:
-        if isinstance(focal_alpha, (list, tuple)):
-            if len(focal_alpha) != 3:
-                raise ValueError("focal_alpha sequence must contain exactly three values.")
-            for alpha_val in focal_alpha:
-                _require_finite(alpha_val, "focal_alpha", 0.0)
-        else:
-            _require_finite(focal_alpha, "focal_alpha", 0.0)
-    class_weights = model["class_weights"]
-    if not isinstance(class_weights, (list, tuple, np.ndarray)) or len(class_weights) != 3:
-        raise ValueError("class_weights must be a 3-element sequence or numpy array.")
-    for weight_val in class_weights:
-        _require_finite(weight_val, "class_weights", 0.0)
-    _require_finite(model["loss_epsilon"], "loss_epsilon", 0.0)
-    if model["loss_epsilon"] <= 0:
-        raise ValueError("loss_epsilon must be positive.")
-    if model["focal_weight"] + model["dice_weight"] <= 0:
-        raise ValueError("focal_weight + dice_weight must be positive.")
-    _require_int(model["border_thickness"], "border_thickness", 1)
-    if (
-        not isinstance(model["border_layer_weights"], (list, tuple))
-        or len(model["border_layer_weights"]) != model["border_thickness"]
+    if not is_unet_v3:
+        _require_finite(model["dice_weight"], "dice_weight", 0.0)
+        _require_finite(model["focal_weight"], "focal_weight", 0.0)
+        _require_finite(model["focal_gamma"], "focal_gamma", 0.0)
+        focal_alpha = model["focal_alpha"]
+        if focal_alpha is not None:
+            if isinstance(focal_alpha, (list, tuple)):
+                if len(focal_alpha) != 3:
+                    raise ValueError("focal_alpha sequence must contain exactly three values.")
+                for alpha_val in focal_alpha:
+                    _require_finite(alpha_val, "focal_alpha", 0.0)
+            else:
+                _require_finite(focal_alpha, "focal_alpha", 0.0)
+        class_weights = model["class_weights"]
+        if not isinstance(class_weights, (list, tuple, np.ndarray)) or len(class_weights) != 3:
+            raise ValueError("class_weights must be a 3-element sequence or numpy array.")
+        for weight_val in class_weights:
+            _require_finite(weight_val, "class_weights", 0.0)
+        _require_finite(model["loss_epsilon"], "loss_epsilon", 0.0)
+        if model["loss_epsilon"] <= 0:
+            raise ValueError("loss_epsilon must be positive.")
+        if model["focal_weight"] + model["dice_weight"] <= 0:
+            raise ValueError("focal_weight + dice_weight must be positive.")
+        _require_int(model["border_thickness"], "border_thickness", 1)
+        if (
+            not isinstance(model["border_layer_weights"], (list, tuple))
+            or len(model["border_layer_weights"]) != model["border_thickness"]
+        ):
+            raise ValueError(
+                "border_layer_weights must contain exactly border_thickness values."
+            )
+        for weight in model["border_layer_weights"]:
+            _require_finite(weight, "border_layer_weight", 0.0)
+
+    _require_int(unet_v3_loss["embedding_dim"], "embedding_dim", 1)
+    for key in (
+        "semantic_weight",
+        "variance_weight",
+        "distance_weight",
+        "regularization_weight",
     ):
-        raise ValueError(
-            "border_layer_weights must contain exactly border_thickness values."
+        _require_finite(unet_v3_loss[key], key, 0.0)
+    if sum(
+        unet_v3_loss[key]
+        for key in (
+            "semantic_weight",
+            "variance_weight",
+            "distance_weight",
+            "regularization_weight",
         )
-    for weight in model["border_layer_weights"]:
-        _require_finite(weight, "border_layer_weight", 0.0)
+    ) <= 0:
+        raise ValueError("At least one UNetV3 loss weight must be positive.")
+    for key in ("delta_variance", "delta_distance", "epsilon"):
+        _require_finite(unet_v3_loss[key], key, 0.0)
+        if unet_v3_loss[key] <= 0:
+            raise ValueError(f"{key} must be positive.")
     if not isinstance(model["save_visualizations"], bool):
         raise ValueError("save_visualizations must be a boolean.")
     _require_int(model["visualization_samples"], "visualization_samples", 0)
