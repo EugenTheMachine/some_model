@@ -221,6 +221,8 @@ def test_unet_v2_config_and_end_to_end_facade(tmp_path, monkeypatch):
     assert (run_dir / "visualizations" / "test" / "metadata.json").is_file()
     vis_files = sorted((run_dir / "visualizations" / "test").glob("*.png"))
     assert len(vis_files) == 2
+    with Image.open(vis_files[0]) as vis_img:
+        assert vis_img.size == (3 * 64 + 8, 64 + 24)
     expected_eval_keys = {
         "loss",
         "focal_loss",

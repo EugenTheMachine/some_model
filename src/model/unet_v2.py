@@ -319,22 +319,31 @@ def eval_unet_v2_epoch(
     return result
 
 
-def render_unet_v2_pair(
+def render_unet_v2_grid(
     image: np.ndarray,
+    gt_semantic: np.ndarray,
     pred_semantic: np.ndarray,
 ) -> Image.Image:
-    """Render a 1x2 visualization grid: input image (left) and 3-class mask (right)."""
+    """Render a 1x3 grid: input image (left), GT labels (middle), model output (right)."""
     orig_rgb = _image_to_rgb(image)
+    gt_rgb = SEMANTIC_PALETTE[np.clip(gt_semantic, 0, 2)]
     pred_rgb = SEMANTIC_PALETTE[np.clip(pred_semantic, 0, 2)]
     height, width = orig_rgb.shape[:2]
     header_height = 24
     gap = 4
-    canvas = Image.new("RGB", (2 * width + gap, height + header_height), (20, 20, 20))
+    panels = [
+        ("Input Image", orig_rgb),
+        ("GT Labels (0=bg, 1=int, 2=border)", gt_rgb),
+        ("Model Output (0=bg, 1=int, 2=border)", pred_rgb),
+    ]
+    canvas = Image.new(
+        "RGB", (len(panels) * width + (len(panels) - 1) * gap, height + header_height), (20, 20, 20)
+    )
     draw = ImageDraw.Draw(canvas)
-    draw.text((4, 4), "Image", fill=(240, 240, 240))
-    draw.text((width + gap + 4, 4), "3-Class Mask (0=bg, 1=int, 2=border)", fill=(240, 240, 240))
-    canvas.paste(Image.fromarray(orig_rgb), (0, header_height))
-    canvas.paste(Image.fromarray(pred_rgb), (width + gap, header_height))
+    for idx, (title, panel_rgb) in enumerate(panels):
+        x_offset = idx * (width + gap)
+        draw.text((x_offset + 4, 4), title, fill=(240, 240, 240))
+        canvas.paste(Image.fromarray(panel_rgb), (x_offset, header_height))
     return canvas
 
 
@@ -347,7 +356,7 @@ def save_unet_v2_visualizations(
     max_samples: int = 4,
     image_names: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Save 1x2 image/3-class-mask visualization PNGs and metadata for a split."""
+    """Save 1x3 input/GT/prediction visualization PNGs and metadata for a split."""
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     model.eval()
@@ -356,11 +365,17 @@ def save_unet_v2_visualizations(
     with torch.no_grad():
         for batch in data_loader:
             if len(batch) == 3:
-                images, _, _ = batch
+                images, labels, _ = batch
             else:
-                images, _ = batch
+                images, labels = batch
             images_dev = images.to(device)
             pred_classes = model.predict_classes(images_dev).cpu().numpy()
+            if labels.ndim == 4 and labels.shape[1] == 2:
+                gt_sem_batch = labels[:, 0].cpu().numpy()
+            else:
+                gt_sem_tensor, _ = build_unet_v2_targets(labels)
+                assert isinstance(gt_sem_tensor, torch.Tensor)
+                gt_sem_batch = gt_sem_tensor.cpu().numpy()
             images_np = images.cpu().numpy()
 
             for b in range(images_np.shape[0]):
@@ -372,7 +387,9 @@ def save_unet_v2_visualizations(
                     else f"sample_{sample_index:04d}"
                 )
                 stem = Path(name).stem
-                panel = render_unet_v2_pair(images_np[b], pred_classes[b])
+                panel = render_unet_v2_grid(
+                    images_np[b], gt_sem_batch[b], pred_classes[b]
+                )
                 file_path = out_path / f"{sample_index:04d}_{stem}.png"
                 panel.save(file_path)
                 saved_records.append(
